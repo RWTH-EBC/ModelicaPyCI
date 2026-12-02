@@ -1,11 +1,9 @@
 import argparse
 import os
-import platform
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-from OMPython import OMCSessionZMQ
 from ebcpy import DymolaAPI, TimeSeriesData
 from ebcpy.utils.statistics_analyzer import StatisticsAnalyzer
 
@@ -62,6 +60,20 @@ class StoreDictKey(argparse.Action):
             return None
 
 
+def start_omc_session():
+    """
+    Start a local OpenModelica (omc) session.
+    OMPython >= 4.1 offers OMCSessionLocal, older versions OMCSessionZMQ.
+    omc is taken from OPENMODELICAHOME or the PATH.
+    """
+    try:
+        from OMPython import OMCSessionLocal
+        return OMCSessionLocal()
+    except ImportError:
+        from OMPython import OMCSessionZMQ
+        return OMCSessionZMQ()
+
+
 class CheckOpenModelica:
 
     def __init__(self,
@@ -80,11 +92,7 @@ class CheckOpenModelica:
         self.library = library
         # [start openModelica]
         logger.info(f'1: Starting OpenModelica instance')
-        if platform.system() == "Windows":
-            self.omc = OMCSessionZMQ()
-
-        else:
-            self.omc = OMCSessionZMQ(dockerOpenModelicaPath="/usr/bin/omc_orig")
+        self.omc = start_omc_session()
         logger.info(f'OpenModelica Version number: {self.omc.sendExpression("getVersion()")}')
         # [start dymola api]
         self.dym_api = None
@@ -229,16 +237,15 @@ class CheckOpenModelica:
                                 check_log.write(warning + "\n")
                 check_log.close()
                 err_log.close()
-                var = self._read_error_log(pack=pack, err_log=error_log, check_log=ch_log,
-                                           options=options)
-                if var != 0:
-                    exit(var)
-                return var
+                # The caller decides about the exit code, so that all packages are checked
+                return self._read_error_log(pack=pack, err_log=error_log, check_log=ch_log,
+                                            options=options)
             else:
                 logger.error(f'Package is not set.')
                 exit(1)
         else:
             logger.info(f"Check was successful.")
+            return 0
 
     def _read_error_log(self, pack: str, err_log, check_log, options: str = None):
         """
@@ -473,6 +480,10 @@ def parse_args():
     check_test_group.add_argument("--changed-flag",
                                   default=False,
                                   action="store_true")
+    check_test_group.add_argument("--main-branch",
+                                  default=None,
+                                  help="With --changed-flag: compare with origin/<main-branch> "
+                                       "instead of the last two commits")
     check_test_group.add_argument("--filter-whitelist-flag",
                                   default=False,
                                   action="store_true")
@@ -513,8 +524,10 @@ if __name__ == '__main__':
         extended_examples_flag=False,
         filter_whitelist_flag=args.filter_whitelist_flag,
         library_package_mo=LIBRARY_PACKAGE_MO,
+        changed_to_branch=args.main_branch,
         tool="om"
     )
+    failed_packages = []
     for package in args.packages:
         for options in args.om_options:
             if options == "OM_CHECK":
@@ -540,6 +553,8 @@ if __name__ == '__main__':
                 error_dict=error_model_dict,
                 exception_list=None,
                 options=options)
+            if exit_var:
+                failed_packages.append(f"{package} ({options})")
 
             if options == "DYMOLA_SIM":
                 model_list = mo.get_model_list(
@@ -561,3 +576,6 @@ if __name__ == '__main__':
                                              stats=STATS)
 
     OM.close_OM()
+    if failed_packages:
+        logger.error(f"OpenModelica {', '.join(args.om_options)} failed for: {', '.join(failed_packages)}")
+        exit(1)
