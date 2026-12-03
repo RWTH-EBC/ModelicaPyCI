@@ -102,7 +102,6 @@ class CheckOpenModelica:
     def simulate_models(self, model_list: list, package: str, exception_list: list = None):
         all_sims_dir = CI_CONFIG.get_file_path("result", "OM_check_result_dir").joinpath(
             "simulate", f'{self.library}.{package}')
-        API_log = Path(self.working_path, "DymolaAPI.log")
         config_structure.create_path(all_sims_dir)
         config_structure.delete_files_in_path(all_sims_dir)
         logger.info(f'Simulate examples and validations')
@@ -110,13 +109,23 @@ class CheckOpenModelica:
         for example in model_list:
             err_list = []
             logger.info(f'Simulate example {example}')
-            result = self.omc.sendExpression(f"simulate({example})")
-            if "The simulation finished successfully" in result["messages"]:
+            try:
+                result = self.omc.sendExpression(f"simulate({example})")
+                messages = result["messages"]
+            except Exception as err:
+                # e.g. omc crashed or returned no simulation record: report and continue
+                result = {}
+                messages = f"Simulation could not be started: {err}"
+            if "The simulation finished successfully" in messages:
                 logger.info(f'\n Successful: {example}\n')
-                config_structure.prepare_data(source_target_dict={result["resultFile"]: all_sims_dir})
+                if result.get("resultFile"):
+                    config_structure.prepare_data(source_target_dict={result["resultFile"]: all_sims_dir})
             else:
-                _err_msg = result["messages"]
-                _err_msg += "\n" + self.omc.sendExpression("getErrorString()")
+                _err_msg = messages
+                try:
+                    _err_msg += "\n" + self.omc.sendExpression("getErrorString()")
+                except Exception as err:
+                    _err_msg += f"\ngetErrorString() failed: {err}"
                 for line in _err_msg.split("\n"):
                     exception_flag = False
                     if len(line) == 0:
@@ -137,7 +146,6 @@ class CheckOpenModelica:
                     logger.warning(f'{_err_msg}')
                 error_model[example] = _err_msg
             config_structure.delete_spec_file(root=os.getcwd(), pattern=example)
-        config_structure.prepare_data(source_target_dict={API_log: all_sims_dir}, del_flag=True)
         return error_model
 
     def check_models(
