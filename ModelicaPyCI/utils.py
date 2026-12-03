@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import subprocess
@@ -80,6 +81,34 @@ def create_changed_files_file(repo_root: Union[str, Path] = None, to_branch: str
     config_structure.check_file_setting(changed_files_file=changed_files_file)
 
     return changed_files_file
+
+
+def load_affected_models():
+    """
+    Affected models written by ModelicaPyCI.structure.affected_models, if the environment
+    variable CI_AFFECTED_MODELS contains the path of its JSON file, otherwise None.
+    """
+    path = os.environ.get("CI_AFFECTED_MODELS")
+    if not path:
+        return None
+    if not os.path.isfile(path):
+        logger.error(f"CI_AFFECTED_MODELS is set, but {path} does not exist.")
+        exit(1)
+    with open(path, "r", encoding="utf-8") as file:
+        affected = json.load(file)
+    logger.info(f"Changed models: {len(affected['check'])} to check, {len(affected['simulate'])} "
+                f"examples to simulate, affected by the changes compared to {affected['main_branch']} "
+                f"(from {path})")
+    return affected
+
+
+def models_of_package(models: list, library: str, package: str) -> list:
+    """Models of the list in <library>.<package> (package "." for the whole library)."""
+    if package == ".":
+        prefix = f"{library}."
+    else:
+        prefix = f"{library}.{package}."
+    return [model for model in models if model.startswith(prefix)]
 
 
 def _get_commit_of_remote_branch(branch: str) -> str:

@@ -10,7 +10,7 @@ from ModelicaPyCI.structure import sort_mo_model as mo
 from ModelicaPyCI.structure import config_structure
 from ModelicaPyCI.pydyminterface import python_dymola_interface
 from ModelicaPyCI.load_global_config import CI_CONFIG
-from ModelicaPyCI.utils import create_changed_files_file, logger
+from ModelicaPyCI.utils import create_changed_files_file, load_affected_models, logger
 
 
 def write_exit_file(message: str = None):
@@ -657,6 +657,29 @@ class CustomTester(regression.Tester):
             self.setDataDictionary(rooPat)
 
 
+def get_affected_regression_packages(affected_examples: list, library: str, package: str, path: str = "."):
+    """
+    Packages with regression tests of the affected examples (structure.affected_models)
+    in the given package (<library>.<subpackage>). The regression test runs per package.
+    Args:
+        affected_examples (): affected examples
+        library (): library name
+        package (): package, e.g. AixLib.Fluid
+        path (): folder of the top-level package.mo of the library
+    """
+    scripts_dir = Path(path, "Resources", "Scripts", "Dymola")
+    packages = set()
+    for model in affected_examples:
+        if model != package and not model.startswith(f"{package}."):
+            continue
+        script = scripts_dir.joinpath(*model.split(".")[1:]).with_suffix(".mos")
+        if script.is_file():
+            packages.add(model.rsplit(".", 1)[0])
+    packages = sorted(packages)
+    logger.info(f"Regression tests of affected models in {package}: {packages or 'none'}")
+    return packages
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description='Run the unit tests or the html validation only.')
     unit_test_group = parser.add_argument_group("arguments to run unit tests")
@@ -822,7 +845,13 @@ if __name__ == '__main__':
             config_structure.create_files(CI_CONFIG.get_file_path("ci_files", "exit_file"))
             if args.changed_flag is False:
                 PACKAGE_LIST = [package]
-            if args.changed_flag is True:
+            affected = load_affected_models() if args.changed_flag else None
+            if affected is not None:
+                PACKAGE_LIST = get_affected_regression_packages(
+                    affected_examples=affected["simulate"], library=args.library,
+                    package=package, path=args.path
+                )
+            elif args.changed_flag is True:
                 changed_files_file = create_changed_files_file(repo_root=args.library_root)
 
                 dymola_api = python_dymola_interface.load_dymola_api(
