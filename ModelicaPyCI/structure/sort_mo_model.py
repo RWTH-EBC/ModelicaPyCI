@@ -6,7 +6,7 @@ from ebcpy import DymolaAPI
 from ModelicaPyCI.load_global_config import CI_CONFIG
 from ModelicaPyCI.pydyminterface.model_management import ModelManagement
 from ModelicaPyCI.structure import config_structure
-from ModelicaPyCI.utils import create_changed_files_file
+from ModelicaPyCI.utils import create_changed_files_file, load_affected_models, models_of_package
 from ModelicaPyCI.utils import logger
 
 
@@ -84,13 +84,20 @@ def get_model_list(
         whitelist_list=whitelist_list_models
     )
     if changed_flag is True:
-        # Get only those which are changed
-        changed_files_file = create_changed_files_file(to_branch=changed_to_branch)
-        changed_models = get_changed_models(
-            changed_files=changed_files_file,
-            library=library,
-            single_package=package
-        )
+        affected = load_affected_models()
+        if affected is not None:
+            # Changed models and the examples that use them (structure.affected_models)
+            changed_models = models_of_package(
+                affected["simulate" if simulate_flag else "check"], library=library, package=package
+            )
+        else:
+            # Get only those which are changed
+            changed_files_file = create_changed_files_file(to_branch=changed_to_branch)
+            changed_models = get_changed_models(
+                changed_files=changed_files_file,
+                library=library,
+                single_package=package
+            )
         model_list = list(set(model_list).intersection(changed_models))
 
     return model_list
