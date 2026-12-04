@@ -70,7 +70,13 @@ class BuildingspyRegressionCheck:
         err_list = list()
         new_ref_list = list()
         for package_modelica_name in package_list:
-            sinlge_package_name = package_modelica_name.split(".")[-1]
+            # Name relative to the library for the result folder and the whitelist, e.g.
+            # Fluid or Fluid.BoilerCHP.Examples: unique also for sub-packages with the same
+            # last name (several Examples packages when testing only affected models)
+            if package_modelica_name.startswith(f"{self.library}."):
+                sinlge_package_name = package_modelica_name[len(self.library) + 1:]
+            else:
+                sinlge_package_name = package_modelica_name.split(".")[-1]
             if create_results:
                 new_ref_list.append(package_modelica_name)
                 logger.info(f'Generate new reference results for package:  {package_modelica_name}')
