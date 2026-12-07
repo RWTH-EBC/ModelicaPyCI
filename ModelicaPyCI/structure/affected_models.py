@@ -2,12 +2,20 @@
 Models affected by the changes of a branch, for CI runs that test only changed models.
 
 Changed classes, compared to the merge base with the main branch:
-  - classes of changed or deleted .mo files (with their nested classes),
-  - classes defined in changed package.mo files (the package itself is not counted, a
-    changed package documentation does not affect its models),
+  - classes of changed or deleted .mo files (with their nested classes); if only the
+    documentation or comments of a class changed, only the class itself is checked,
+  - changed package.mo files: the package with all its classes, unless only the
+    documentation or comments changed (then nothing is tested); for the top-level
+    package.mo of the library, changes of its annotation (version, conversion, uses)
+    select no model either,
   - models whose regression script (.mos) or reference result changed,
-  - classes whose .mo file names a changed resource (e.g. modelica://<Library>/Resources/Data/...),
+  - classes that name a changed resource: the full path (modelica://<Library>/Resources/...),
+    the file name, or the folder of the resource in a string (e.g. a path built from a
+    folder and a file name parameter). Documentation images (Resources/Images) are not
+    tested.
   - models removed from a whitelist (they are tested again).
+Changes that select no model (e.g. a resource no model names) are listed in the summary;
+they are tested by the full CI.
 
 Affected models are the changed classes and all examples that use one of them, also
 through inheritance, redeclarations and media. The used classes of each example are
@@ -39,6 +47,88 @@ CLASS_DEFINITION = re.compile(
     r"(?:model|block|connector|record|type|function|package|class)\s+(\w+)",
     re.MULTILINE
 )
+
+
+STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
+COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/', re.DOTALL)
+
+
+def without_documentation(text: str, keyword: str = "Documentation"):
+    """
+    Text of a .mo file without comments, <keyword>(...) (Documentation or the whole
+    annotation) and whitespace, to find changes that only affect the documentation.
+    """
+    # Comments outside of strings
+    parts, last = [], 0
+    for match in STRING.finditer(text):
+        parts.append(COMMENT.sub("", text[last:match.start()]))
+        parts.append(match.group(0))
+        last = match.end()
+    parts.append(COMMENT.sub("", text[last:]))
+    text = "".join(parts)
+    # Documentation(...) with nested parentheses, strings may contain parentheses
+    result, i = [], 0
+    for match in re.finditer(rf"\b{keyword}\s*\(", text):
+        if match.start() < i:
+            continue
+        result.append(text[i:match.start()])
+        depth, j = 0, match.end() - 1
+        while j < len(text):
+            char = text[j]
+            if char == '"':
+                end = STRING.match(text, j)
+                j = end.end() if end else j + 1
+                continue
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        if keyword == "annotation":
+            # the ";" of an annotation statement ("annotation (...);")
+            k = j
+            while k < len(text) and text[k].isspace():
+                k += 1
+            if k < len(text) and text[k] == ";":
+                j = k + 1
+        i = j
+    result.append(text[i:])
+    return re.sub(r"\s+", "", "".join(result))
+
+
+def only_documentation_changed(path: str, base: str, keyword: str = "Documentation"):
+    """True if the file differs from its version in base only in documentation or comments."""
+    try:
+        old = git("show", f"{base}:{path}")
+    except subprocess.CalledProcessError:
+        return False  # new file
+    new = Path(path).read_text(encoding="utf-8", errors="ignore")
+    return without_documentation(old, keyword) == without_documentation(new, keyword)
+
+
+def resource_users(path: str, library: str, mo_texts: dict):
+    """Classes whose .mo file names the resource: full path, file name or its folder."""
+    name = Path(path).name
+    folders = [f"{parent.as_posix()}/" for parent in Path(path).parents
+               if parent.as_posix().startswith(f"{library}/Resources/") and parent.as_posix() != f"{library}/Resources"]
+    users = []
+    for cls, text in mo_texts.items():
+        if path in text:
+            users.append(cls)
+            continue
+        for literal in STRING.findall(text):
+            literal = literal.replace("\\\\", "/").split("://", 1)[-1]
+            if len(name) >= 5 and (literal == name or literal.endswith(f"/{name}")):
+                users.append(cls)
+                break
+            # folder in a path built with string concatenation, e.g. ".../WeatherData/" + fileName
+            if literal.endswith("/") and literal in folders:
+                users.append(cls)
+                break
+    return users
 
 
 def git(*args):
@@ -100,8 +190,11 @@ def read_list(path: Path):
 
 
 def changed_classes(files: list, base: str, library: str):
-    """Changed classes (see module docstring) and the reason for each."""
-    reasons = {}
+    """
+    Changed classes (see module docstring) and the reason for each, classes that are only
+    checked (documentation changed) and changes that select no model.
+    """
+    reasons, check_only, not_tested = {}, {}, {}
 
     def add(name, reason):
         reasons.setdefault(name, reason)
@@ -113,15 +206,25 @@ def changed_classes(files: list, base: str, library: str):
     for status, path in files:
         name = class_of_file(path, library)
         if name is not None:
-            if path.endswith("/package.mo"):
-                if status == "D" or not Path(path).is_file():
-                    add(name, f"{path} deleted")
-                    continue
+            if status == "D" or not Path(path).is_file():
+                add(name, f"{path} deleted")
+            elif status == "M" and path == f"{library}/package.mo" and only_documentation_changed(
+                    path, base, keyword="annotation"):
+                # version, conversion scripts, uses: would select every model of the library
+                not_tested[path] = "only the annotation of the library (version, conversion, uses) changed"
+            elif status == "M" and only_documentation_changed(path, base):
+                if path.endswith("/package.mo"):
+                    not_tested[path] = "only documentation or comments changed"
+                else:
+                    check_only[name] = f"only documentation or comments of {path} changed"
+            elif path.endswith("/package.mo"):
+                # constants, types or nested classes of the package: all users of the package
+                add(name, f"{path} changed")
                 text = Path(path).read_text(encoding="utf-8", errors="ignore")
                 for nested in nested_classes(text, name.split(".")[-1]):
                     add(f"{name}.{nested}", f"defined in {path}")
             else:
-                add(name, f"{path} {'deleted' if status == 'D' else 'changed'}")
+                add(name, f"{path} {'added' if status == 'A' else 'changed'}")
             continue
         if path.startswith(f"{library}/Resources/Scripts/Dymola/") and path.endswith(".mos"):
             rel = Path(path).relative_to(Path(library, "Resources", "Scripts", "Dymola")).with_suffix("")
@@ -132,14 +235,19 @@ def changed_classes(files: list, base: str, library: str):
             if model is not None:
                 add(model, f"reference result {path} changed")
             continue
+        if path.startswith(f"{library}/Resources/Images/"):
+            not_tested[path] = "documentation image"
+            continue
         if path.startswith(f"{library}/Resources/"):
             # data files: classes whose .mo file names the resource
             if mo_texts is None:
                 mo_texts = {cls: file.read_text(encoding="utf-8", errors="ignore")
                             for cls, file in model_files(library).items()}
-            for cls, text in mo_texts.items():
-                if path in text:
-                    add(cls, f"uses resource {path}")
+            users = resource_users(path, library, mo_texts)
+            for cls in users:
+                add(cls, f"uses resource {path}")
+            if not users:
+                not_tested[path] = "resource not named in any model"
             continue
         if path.startswith(f"{whitelist_dir}/") and path.endswith(".txt") and status != "D":
             try:
@@ -149,7 +257,14 @@ def changed_classes(files: list, base: str, library: str):
             for model in sorted(old - read_list(Path(path))):
                 if model.startswith(f"{library}."):
                     add(model, f"removed from {path}")
-    return reasons
+            continue
+        if not path.startswith(f"{library}/"):
+            continue  # e.g. CI configuration
+        not_tested.setdefault(path, "no model selected for this file")
+    for name in list(check_only):
+        if name in reasons:
+            del check_only[name]
+    return reasons, check_only, not_tested
 
 
 def examples(library: str):
@@ -227,11 +342,16 @@ def write_summary(path: Path, result: dict):
     if result["unresolved"]:
         lines += [f"{len(result['unresolved'])} examples could not be resolved by OpenModelica "
                   "and are tested as well.", ""]
-    for title, key in (("Changed classes", "changed_classes"), ("Affected examples", "simulate")):
+    if result["not_tested"]:
+        lines += [f"{len(result['not_tested'])} changed files select no model, the full CI tests them:", ""]
+        lines += [f"- `{path}`: {reason}" for path, reason in result["not_tested"].items()]
+        lines.append("")
+    for title, key in (("Changed classes", "changed_classes"), ("Only checked (documentation changed)", "check_only"),
+                       ("Affected examples", "simulate")):
         items = result[key]
         if items:
             lines += ["<details>", f"<summary>{title} ({len(items)})</summary>", ""]
-            if key == "changed_classes":
+            if isinstance(items, dict):
                 lines += [f"- `{name}`: {reason}" for name, reason in items.items()]
             else:
                 lines += [f"- `{name}`" for name in items]
@@ -253,17 +373,22 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     base, files = changed_files(args.main_branch)
-    reasons = changed_classes(files, base, args.library)
+    reasons, check_only, not_tested = changed_classes(files, base, args.library)
     changed = set(reasons)
-    logger.info("%d changed files, %d changed classes", len(files), len(changed))
+    logger.info("%d changed files, %d changed classes, %d only checked, %d select no model",
+                len(files), len(changed), len(check_only), len(not_tested))
+    for path, reason in not_tested.items():
+        logger.info("Not tested: %s (%s)", path, reason)
     simulate, unresolved = affected_examples(args.library, changed)
     existing = set(model_files(args.library))
-    check = sorted({name for name in changed if name in existing} | set(simulate))
+    check = sorted({name for name in changed | set(check_only) if name in existing} | set(simulate))
     result = {
         "main_branch": args.main_branch,
         "base": base,
         "changed_files": [path for _, path in files],
         "changed_classes": dict(sorted(reasons.items())),
+        "check_only": dict(sorted(check_only.items())),
+        "not_tested": dict(sorted(not_tested.items())),
         "check": check,
         "simulate": simulate,
         "unresolved": unresolved,
