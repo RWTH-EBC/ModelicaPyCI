@@ -246,8 +246,8 @@ def summarize_reference_changes(library: str, ref_dir: str, main_branch: str, re
                   "|---|---|---|---|---|"]
         lines += [f"| `{d[0]}` | `{d[1]}` | {d[2]} | {d[3]} | {d[4]} |" for d in details]
         lines += ["", "</details>", ""]
-    lines += ["New reference results: " + (", ".join(f"`{n}`" for n in added) or "-")
-              + " · Deleted: " + (", ".join(f"`{n}`" for n in deleted) or "-"), ""]
+    lines += ["- New reference results: " + (", ".join(f"`{n}`" for n in added) or "none"),
+              "- Deleted reference results: " + (", ".join(f"`{n}`" for n in deleted) or "none"), ""]
     return "\n".join(lines)
 
 
