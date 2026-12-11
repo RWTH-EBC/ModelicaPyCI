@@ -190,8 +190,19 @@ def _yes_no(value) -> str:
     return "?" if value is None else ("yes" if value else "no")
 
 
+# Changes below this deviation (relative to the range of the variable) that the regression test
+# does not detect are listed collapsed, e.g. reference results created again with equal values
+RELEVANT_DEVIATION = 1e-3
+
+
+def _reference_table(rows: list) -> list:
+    lines = ["| Reference | Detected by regression test | Max. deviation (of range) | Most affected variable |",
+             "|---|---|---|---|"]
+    return lines + [f"| `{r['name']}` | {r['detected']} | {r['deviation']} | {r['variable']} |" for r in rows]
+
+
 def summarize_reference_changes(library: str, ref_dir: str, main_branch: str, result_dir: Path,
-                                page_url: str = None) -> str:
+                                page_url: str = None, relevant_deviation: float = RELEVANT_DEVIATION) -> str:
     changed, merge_base = get_changed_reference_files(ref_dir=ref_dir, main_branch=main_branch)
     if not changed:
         logger.info("No reference results changed compared to %s", main_branch)
@@ -210,38 +221,55 @@ def summarize_reference_changes(library: str, ref_dir: str, main_branch: str, re
         old = read_reference_file_at(merge_base, path)
         new = read_reference_file(path)
         variables = sorted(set(old) | set(new))
-        file_detected, worst = False, None
+        file_detected, worst, file_details = False, None, []
         for variable in variables:
             if variable not in old or variable not in new:
                 file_detected = True
-                details.append((name, variable, "yes", "only in " + ("branch" if variable in new else main_branch), ""))
+                file_details.append((name, variable, "yes", "only in " + ("branch" if variable in new else main_branch), ""))
                 continue
             deviation = compare_series(old[variable], new[variable])
             if deviation["max_abs"] == 0:
                 continue
             detected = detected_by_regression_test(old[variable], new[variable])
             file_detected = file_detected or bool(detected)
-            details.append((name, variable, _yes_no(detected), _fmt(deviation["max_abs"]), _pct(deviation["max_range"])))
+            file_details.append((name, variable, _yes_no(detected), _fmt(deviation["max_abs"]),
+                                 _pct(deviation["max_range"])))
             if worst is None or deviation["max_range"] > worst[1]:
                 worst = (variable, deviation["max_range"])
-        files.append((name, "yes" if file_detected else "no",
-                      _pct(worst[1]) if worst else "0 %", f"`{worst[0]}`" if worst else "-"))
+        max_range = worst[1] if worst else 0.0
+        relevant = file_detected or max_range >= relevant_deviation
+        files.append({"name": name, "detected": "yes" if file_detected else "no", "max_range": max_range,
+                      "deviation": _pct(max_range) if worst else "0 %",
+                      "variable": f"`{worst[0]}`" if worst else "-", "relevant": relevant})
+        if relevant:
+            details += file_details
         plot_file = f"{name}.html"
         plot_reference_change(name, old, new, variables, output_dir / plot_file)
         plot_files.append(plot_file)
     if plot_files:
         write_index(output_dir, plot_files)
 
+    relevant = sorted((f for f in files if f["relevant"]), key=lambda f: -f["max_range"])
+    minor = sorted((f for f in files if not f["relevant"]), key=lambda f: -f["max_range"])
     lines = [f"### Changed reference results ({len(files)})", ""]
     if page_url and plot_files:
         lines += [f"Plots `{main_branch}` vs. branch: {page_url}/{REFERENCE_CHANGES_DIR}/index.html", ""]
-    if files:
-        lines += ["| Reference | Detected by regression test | Max. deviation (of range) | Most affected variable |",
-                  "|---|---|---|---|"]
-        lines += [f"| `{f[0]}` | {f[1]} | {f[2]} | {f[3]} |" for f in files]
+    if relevant:
+        lines += [f"**To review ({len(relevant)})**: detected by the regression test or deviating by at least "
+                  f"{_pct(relevant_deviation)} of the range of a variable.", ""]
+        lines += _reference_table(relevant)
         lines.append("")
+    elif files:
+        lines += [f"None of the changed reference results deviates by {_pct(relevant_deviation)} of the range "
+                  "or more, and the regression test detects none of the deviations.", ""]
+    if minor:
+        lines += [f"<details><summary>Without relevant deviation ({len(minor)}): not detected by the regression "
+                  f"test and below {_pct(relevant_deviation)} of the range, e.g. reference results created again"
+                  "</summary>", ""]
+        lines += _reference_table(minor)
+        lines += ["", "</details>", ""]
     if details:
-        lines += ["<details><summary>All changed variables</summary>", "",
+        lines += ["<details><summary>Changed variables of the references to review</summary>", "",
                   "| Reference | Variable | Detected by regression test | Max. abs. deviation | Max. deviation (of range) |",
                   "|---|---|---|---|---|"]
         lines += [f"| `{d[0]}` | `{d[1]}` | {d[2]} | {d[3]} | {d[4]} |" for d in details]
@@ -333,6 +361,10 @@ def parse_args():
                         help="Compare changed reference results with the main branch")
     parser.add_argument("--regression-errors-flag", action="store_true",
                         help="Summarise failed regression tests from the funnel_comp folders")
+    parser.add_argument("--relevant-deviation", type=float, default=RELEVANT_DEVIATION,
+                        help="Changed reference results that the regression test does not detect and that deviate "
+                             "less than this (relative to the range of a variable) are listed collapsed "
+                             f"(default {RELEVANT_DEVIATION})")
     return parser.parse_args()
 
 
@@ -349,7 +381,8 @@ if __name__ == '__main__':
         sections.append(summarize_reference_changes(
             library=args.library,
             ref_dir=str(Path(args.library).joinpath(CI_CONFIG.artifacts.library_ref_results_dir).as_posix()),
-            main_branch=args.main_branch, result_dir=result_dir, page_url=args.page_url))
+            main_branch=args.main_branch, result_dir=result_dir, page_url=args.page_url,
+            relevant_deviation=args.relevant_deviation))
     summary = "\n".join(section for section in sections if section)
     summary_file = Path(args.summary_file) if args.summary_file else result_dir / "ci_summary.md"
     summary_file.parent.mkdir(parents=True, exist_ok=True)
