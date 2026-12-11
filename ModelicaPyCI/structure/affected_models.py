@@ -26,9 +26,17 @@ The result is written to a JSON file. get_model_list (--changed-flag) and
 reference_check (--changed-flag) use it instead of the changed files when the
 environment variable CI_AFFECTED_MODELS contains its path.
 
+Libraries the library uses (e.g. AixLib and IBPSA for BESMod) are loaded in OpenModelica
+before the library with --load-libraries. Libraries of the OpenModelica package manager
+(Modelica, SDF, ...) are loaded through the uses annotations. If a dependency cannot be
+loaded, the examples that use it cannot be resolved and count as affected.
+
 Example:
     python -m ModelicaPyCI.structure.affected_models --library AixLib --main-branch main \
         --output ci/Configfiles/ci_affected_models.json
+    python -m ModelicaPyCI.structure.affected_models --library BESMod --main-branch main \
+        --load-libraries installed_dependencies/IBPSA/IBPSA/package.mo \
+        installed_dependencies/AixLib/AixLib/package.mo
 """
 import argparse
 import json
@@ -292,7 +300,23 @@ def uses_changed(used: set, changed: set):
     return False
 
 
-def affected_examples(library: str, changed: set):
+def load_dependencies(omc, package_mos: list):
+    """Load the libraries the library uses (package.mo files). Failures only warn."""
+    for package_mo in package_mos:
+        path = Path(package_mo).resolve()
+        if not path.is_file():
+            logger.warning("Dependency %s does not exist, the examples using it count as affected.", package_mo)
+            continue
+        start = time.time()
+        if omc.sendExpression(f'loadFile("{path.as_posix()}")') is True:
+            logger.info("Loaded %s (%.0f s)", path.parent.name, time.time() - start)
+        else:
+            logger.warning("Loading %s failed, the examples using it count as affected: %s",
+                           package_mo, omc.sendExpression("getErrorString()"))
+        omc.sendExpression("getErrorString()")
+
+
+def affected_examples(library: str, changed: set, dependencies: list = None):
     """Examples that use a changed class, and the examples OpenModelica could not resolve."""
     from ModelicaPyCI.unittest.om_check import start_omc_session
 
@@ -301,6 +325,7 @@ def affected_examples(library: str, changed: set):
         return [], []
     omc = start_omc_session()
     logger.info("OpenModelica %s", omc.sendExpression("getVersion()"))
+    load_dependencies(omc, dependencies or [])
     package_mo = Path(library, "package.mo").resolve().as_posix()
     if omc.sendExpression(f'loadFile("{package_mo}")') is not True:
         logger.error("Loading %s failed: %s", package_mo, omc.sendExpression("getErrorString()"))
@@ -367,6 +392,8 @@ def parse_args():
     parser.add_argument("--output", default=None,
                         help="JSON file (default: ci_affected_models.json in the ci_files folder)")
     parser.add_argument("--summary-file", default=None, help="Append a Markdown summary, e.g. $GITHUB_STEP_SUMMARY")
+    parser.add_argument("--load-libraries", nargs="*", default=[],
+                        help="package.mo files of libraries the library uses, loaded before it")
     return parser.parse_args()
 
 
@@ -379,7 +406,7 @@ if __name__ == "__main__":
                 len(files), len(changed), len(check_only), len(not_tested))
     for path, reason in not_tested.items():
         logger.info("Not tested: %s (%s)", path, reason)
-    simulate, unresolved = affected_examples(args.library, changed)
+    simulate, unresolved = affected_examples(args.library, changed, args.load_libraries)
     existing = set(model_files(args.library))
     check = sorted({name for name in changed | set(check_only) if name in existing} | set(simulate))
     result = {
