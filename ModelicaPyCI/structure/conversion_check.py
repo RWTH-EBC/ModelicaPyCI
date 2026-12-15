@@ -7,6 +7,8 @@ Compared are the merge base with origin/<main branch> and HEAD (as in affected_m
 - public components (parameters, connectors, sub-models) that were removed or changed their type,
 - new public parameters without a default value (existing instances and records extending the
   class would miss a value),
+- replaceable models and components whose constraining class (redeclarations may not fit any
+  more) or default (behaviour of models that use the default) changed,
 also for classes of the library that inherit such a change through extends.
 
 The draft (Convert<Library>_from_<old>_to_<new>_draft.mos in the result folder) contains
@@ -17,8 +19,10 @@ The draft (Convert<Library>_from_<old>_to_<new>_draft.mos in the result folder) 
 - TODO comments for everything that needs a decision (removed classes, connectors, parameters
   without default value).
 Class names are those before the conversion, as Dymola applies the script to the old models.
-If the conversion script of this version exists already, only changes it does not mention yet
-go into the draft.
+Each change is "converted" if a command of the conversion script of this version names the class
+(in quotes) and the element, "documented" if a comment names the full class name and the element
+(for changes that cannot be converted, e.g. "adapt manually: ..."), otherwise "missing". Only
+missing changes go into the draft.
 
 The Modelica code is read with a simple parser, not with a Modelica tool: one class per file,
 extends within the library are followed, imports are not. The result is a starting point that
@@ -150,6 +154,16 @@ class Component:
     prefixes: set
     has_default: bool
     public: bool
+    constraint: str = ""   # constrainedby of a replaceable component or class
+
+    @property
+    def is_replaceable(self):
+        return "replaceable" in self.prefixes
+
+    @property
+    def is_class(self):
+        """Replaceable class such as "replaceable model AHUMod = ... constrainedby ..."."""
+        return "class" in self.prefixes
 
     @property
     def is_parameter(self):
@@ -213,6 +227,14 @@ def parse_class(name: str, text: str) -> ClassInfo:
         prefixes = set()
         while words and words[0] in _PREFIXES:
             prefixes.add(words.pop(0))
+        replaceable_class = re.match(rf"^(model|block|record|package|function|connector)\s+(\w+)\s*=\s*({_NAME})(.*)$",
+                                     " ".join(words), re.S)
+        if "replaceable" in prefixes and replaceable_class:
+            constraint = re.search(rf"\bconstrainedby\s+({_NAME})", replaceable_class.group(4))
+            info.components[replaceable_class.group(2)] = Component(
+                name=replaceable_class.group(2), type=replaceable_class.group(3), prefixes=prefixes | {"class"},
+                has_default=True, public=public, constraint=constraint.group(1) if constraint else "")
+            continue
         if not words or words[0] in _CLASS_KINDS or words[0] in _NOT_A_TYPE:
             continue
         match = re.match(rf"^({_NAME})(\s*\[[^\]]*\])?\s+([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*(.*)$", " ".join(words), re.S)
@@ -223,9 +245,10 @@ def parse_class(name: str, text: str) -> ClassInfo:
             continue
         after = rest[_skip_parentheses(rest, 0):] if rest.startswith("(") else rest
         has_default = after.lstrip().startswith(("=", ":="))
+        constraint = re.search(rf"\bconstrainedby\s+({_NAME})", rest) if "replaceable" in prefixes else None
         info.components[match.group(3)] = Component(
             name=match.group(3), type=match.group(1), prefixes=prefixes,
-            has_default=has_default, public=public)
+            has_default=has_default, public=public, constraint=constraint.group(1) if constraint else "")
     return info
 
 
@@ -314,12 +337,14 @@ class LibraryVersion:
         for base, modified in self.bases(class_name):
             for name, component in self.interface(base, seen).items():
                 if name in modified and not component.has_default:
-                    component = Component(component.name, component.type, component.prefixes, True, component.public)
+                    component = Component(component.name, component.type, component.prefixes, True,
+                                          component.public, component.constraint)
                 components[name] = component
         scope = class_name.rsplit(".", 1)[0]
         for name, component in self.parsed(class_name).components.items():
             components[name] = Component(component.name, self.resolve(component.type, scope),
-                                         component.prefixes, component.has_default, component.public)
+                                         component.prefixes, component.has_default, component.public,
+                                         self.resolve(component.constraint, scope) if component.constraint else "")
         return {n: c for n, c in components.items() if c.public}
 
     def subclasses(self, classes: set) -> set:
@@ -416,12 +441,31 @@ def compare_class(old_name: str, new_name: str, old: LibraryVersion, new: Librar
             lines = [f"// TODO {old_name}: parameter {name} removed, its modifiers are dropped. Check the behaviour."] + lines
         changes.append(Change(old_name, "removed_parameter", name, lines, bool(guess)))
     for name in removed:
+        if before[name].is_class:
+            changes.append(Change(old_name, "removed_component", f"{name} (replaceable {before[name].type})", [
+                f"// TODO {old_name}: replaceable class {name} removed. Redeclarations of it in user models fail;",
+                f"//   convertElement(\"{old_name}\", \"{name}\", \"<new name>\") if renamed."], True))
+            continue
         if before[name].is_parameter or not before[name].is_connector:
             continue   # removed sub-models and variables are rarely used from outside
         changes.append(Change(old_name, "removed_component", f"{name} ({before[name].type})", [
             f"// TODO {old_name}: component {name} ({before[name].type}) removed. Connections and modifiers",
             f"//   of it in user models fail; convertElement(\"{old_name}\", \"{name}\", \"<new name>\") if renamed."], True))
     for name in sorted(set(before) & set(after)):
+        old_c, new_c = before[name], after[name]
+        if old_c.is_replaceable and new_c.is_replaceable:
+            old_constraint, new_constraint = old_c.constraint or old_c.type, new_c.constraint or new_c.type
+            if old_constraint != new_constraint:
+                changes.append(Change(old_name, "changed_constraint",
+                                      f"{name}: {old_constraint} -> {new_constraint}", [
+                    f"// TODO {old_name}: {name} is now constrained by {new_constraint} (was {old_constraint}).",
+                    "//   Redeclarations with classes that do not extend it fail: convert or document them."], True))
+            if old_c.type != new_c.type:
+                changes.append(Change(old_name, "changed_default", f"{name}: {old_c.type} -> {new_c.type}", [
+                    f"// TODO {old_name}: default of the replaceable {name} changed from {old_c.type} to {new_c.type}.",
+                    "//   Models that use the default behave differently: document it here and in the release notes."],
+                    True))
+            continue
         if before[name].type != after[name].type and (before[name].is_parameter or before[name].is_connector):
             changes.append(Change(old_name, "changed_type", f"{name}: {before[name].type} -> {after[name].type}", [
                 f"// TODO {old_name}: type of {name} changed from {before[name].type} to {after[name].type};",
@@ -519,21 +563,72 @@ def find_script(library: str, new: LibraryVersion, old_version: str, new_version
     return f"Convert{library}_from_{old_version}_to_{next_version(old_version)}.mos", None, False
 
 
-def covered(change: Change, script_text: str) -> bool:
+CONVERTED, DOCUMENTED, MISSING = "converted", "documented", "missing"
+
+
+def script_units(script_text: str) -> list:
     """
-    Whether the conversion script handles the change: a line with the class (in quotes) and, for
-    changes of a component, its name. A comment such as
-    // "AixLib.A.B" u: no conversion needed
-    marks a change as handled that needs no conversion.
+    Commands and comments of a conversion script as (kind, text): commands are joined over their
+    lines up to the ";", comments are grouped in paragraphs (a blank line or a "- " starts a new one).
     """
-    if not script_text:
-        return False
-    lines = [line for line in script_text.splitlines() if f'"{change.class_name}"' in line]
-    if change.kind in ("moved_package", "moved", "removed_class"):
-        return bool(lines)
-    component = re.match(r"\w+", change.detail).group(0)
-    return any(re.search(rf"\b{re.escape(component)}\b", line.replace(f'"{change.class_name}"', ""))
-               for line in lines)
+    units, command, comment = [], [], []
+
+    def flush_comment():
+        if comment:
+            units.append(("comment", " ".join(comment)))
+            comment.clear()
+
+    for line in (script_text or "").splitlines():
+        code, _, note = line.partition("//")
+        if code.strip():
+            flush_comment()
+            command.append(code.strip())
+            if code.rstrip().endswith(";"):
+                units.append(("command", " ".join(command)))
+                command = []
+        note = note.strip()
+        if note:
+            if note.startswith("- "):
+                flush_comment()
+            comment.append(note)
+        elif not code.strip():
+            flush_comment()
+    flush_comment()
+    if command:
+        units.append(("command", " ".join(command)))
+    return units
+
+
+def coverage(change: Change, units: list) -> str:
+    """
+    converted: a command names the class (in quotes) and, for changes of an element, its name;
+    documented: a comment names the full class name and the element, e.g.
+    // AixLib.A.B: the connector u was removed, adapt the connections manually
+    """
+    element = re.match(r"\w+", change.detail).group(0) if change.kind not in (
+        "moved_package", "moved", "removed_class") else None
+    class_pattern = re.compile(rf'(?<![\w.]){re.escape(change.class_name)}(?![\w])')
+
+    def names_element(text):
+        return element is None or re.search(rf"\b{re.escape(element)}\b", class_pattern.sub("", text))
+
+    for kind, text in units:
+        if kind == "command" and f'"{change.class_name}"' in text and names_element(text):
+            return CONVERTED
+    for kind, text in units:
+        if kind == "comment" and class_pattern.search(text) and names_element(text):
+            return DOCUMENTED
+    return MISSING
+
+
+def entry_in_package(package_text: str, old_version: str) -> bool:
+    """Whether the conversion annotation has a from(...) for old_version (also version={"a", "b"})."""
+    for match in re.finditer(r"\bfrom\s*\(", package_text):
+        block = package_text[match.end() - 1:_skip_parentheses(package_text, match.end() - 1)]
+        versions = re.search(r'\bversion\s*=\s*(\{[^}]*\}|"[^"]*")', block)
+        if versions and f'"{old_version}"' in versions.group(1):
+            return True
+    return False
 
 
 def conversion_entry(library: str, old_version: str, script_name: str) -> str:
@@ -564,38 +659,53 @@ KIND_TEXT = {
     "moved_package": "package moved", "moved": "class moved", "removed_class": "class removed",
     "removed_parameter": "parameter removed", "removed_component": "component removed",
     "changed_type": "type of component changed", "new_parameter_without_default": "new parameter without default",
+    "changed_constraint": "constraining class of replaceable changed",
+    "changed_default": "default of replaceable changed (behaviour)",
 }
+STATUS_TEXT = {CONVERTED: "✅ converted", DOCUMENTED: "📝 documented, adapt manually", MISSING: "❌ missing"}
 
 
-def summary(changes: list, uncovered: list, library: str, script_name: str, script_exists: bool,
+def summary(changes: list, status: dict, library: str, script_name: str, script_exists: bool,
             entry_missing: bool, old_version: str, draft_url: str, main_branch: str, draft_text: str) -> str:
     if not changes:
         return ""
-    lines = [f"### Conversion script ({len(uncovered)} of {len(changes)} changes not covered)" if uncovered
-             else f"### Conversion script ({len(changes)} changes, all covered)", ""]
-    lines += [f"The public interface of {library} changed compared to `{main_branch}`: models of users "
-              "may need to be converted."]
-    if uncovered:
-        target = f"`{library}/Resources/Scripts/{script_name}`"
-        lines += ["", f"**Draft of the conversion script**: {draft_url or 'artifact conversion-check-result'}. "
-                  f"Check it, decide the `TODO` lines and {'add the lines to' if script_exists else 'save it as'} "
-                  f"{target}."]
+    missing = [c for c in changes if status[id(c)] == MISSING]
+    script = f"`{library}/Resources/Scripts/{script_name}`"
+    if missing:
+        lines = [f"### Conversion script: {len(missing)} of {len(changes)} changes missing", ""]
+    elif entry_missing:
+        lines = [f"### Conversion script: all {len(changes)} changes handled, entry in package.mo missing", ""]
+    else:
+        lines = [f"### Conversion script: all {len(changes)} changes handled ✅", ""]
+    lines += [f"Changes of the public interface compared to `{main_branch}` that can break models of users. "
+              f"Each one needs a command in {script} that converts these models, or a comment there that "
+              "explains how to adapt them manually."]
+    if not script_exists:
+        lines += ["", f"The script {script} does not exist yet."]
+    if missing:
+        lines += ["", f"**Draft for the missing changes**: {draft_url or 'artifact conversion-check-result'}. "
+                  f"Check it, decide the `TODO` lines and {'add them to' if script_exists else 'save it as'} "
+                  f"{script}."]
     if entry_missing:
         lines += ["", f"Add to the conversion annotation of `{library}/package.mo`:", "", "```modelica",
                   conversion_entry(library, old_version, script_name), "```"]
-    lines += ["", "| Class | Change | In the conversion script |", "|---|---|---|"]
-    for change in changes[:MAX_TABLE_ROWS]:
-        state = "✅" if change not in uncovered else ("⚠️ decide" if change.needs_decision else "draft")
+    lines += ["", "| Class | Change | Status |", "|---|---|---|"]
+    order = {MISSING: 0, DOCUMENTED: 1, CONVERTED: 2}
+    for change in sorted(changes, key=lambda c: order[status[id(c)]])[:MAX_TABLE_ROWS]:
         detail = f": {change.detail}" if change.detail else ""
+        state = STATUS_TEXT[status[id(change)]]
+        if status[id(change)] == MISSING and change.needs_decision:
+            state += " (decide, see draft)"
         lines.append(f"| `{change.class_name}` | {KIND_TEXT[change.kind]}{detail} | {state} |")
     if len(changes) > MAX_TABLE_ROWS:
-        lines.append(f"| … | {len(changes) - MAX_TABLE_ROWS} more, see the draft | |")
-    if uncovered and len(draft_text) < 20000:
-        lines += ["", "<details><summary>Draft</summary>", "", "```modelica", draft_text, "```", "", "</details>"]
-    lines += ["", "<sub>Found with a simple parser (no Modelica tool): check the draft, and also changes it "
-              "cannot see, e.g. a changed meaning of parameters. A change that needs no conversion is marked as "
-              f"handled by a comment in the script with the class in quotes and the name, e.g. "
-              f"<code>// \"{library}.A.B\" u: no conversion needed</code>.</sub>", ""]
+        lines.append(f"| … | {len(changes) - MAX_TABLE_ROWS} more, see the job log | |")
+    if missing and len(draft_text) < 20000:
+        lines += ["", "<details><summary>Draft for the missing changes</summary>", "", "```modelica", draft_text,
+                  "```", "", "</details>"]
+    lines += ["", "<sub>✅ converted: a command in the script names the class (in quotes) and, for an element, "
+              "its name. 📝 documented: a comment names the full class name and the element, for changes that "
+              "cannot be converted or need none. Found with a simple parser (no Modelica tool): changes it "
+              "cannot see, e.g. a changed meaning or default value of a parameter, still need a check.</sub>", ""]
     return "\n".join(lines)
 
 
@@ -622,10 +732,11 @@ def main():
     changes, old, new = find_changes(args.library, args.main_branch, args.head)
     old_version, new_version = old.version(), new.version()
     script_name, script_text, script_exists = find_script(args.library, new, old_version, new_version)
-    uncovered = [c for c in changes if not covered(c, script_text)]
+    units = script_units(script_text)
+    status = {id(c): coverage(c, units) for c in changes}
+    uncovered = [c for c in changes if status[id(c)] == MISSING]
     package_text = new.text(args.library) or ""
-    entry_missing = bool(changes) and not re.search(
-        rf'from\s*\(\s*version\s*=\s*"{re.escape(old_version or "")}"', package_text)
+    entry_missing = bool(changes) and not entry_in_package(package_text, old_version or "")
     draft_name = script_name.replace(".mos", "_draft.mos")
     draft_text = ""
     if uncovered:
@@ -633,16 +744,16 @@ def main():
                     f"{args.main_branch} ({old_version})")
         draft_text = (output_dir / draft_name).read_text()
     draft_url = f"{args.page_url}/{RESULT_SUBDIR}/{draft_name}" if args.page_url and uncovered else None
-    text = summary(changes, uncovered, args.library, script_name, script_exists, entry_missing,
+    text = summary(changes, status, args.library, script_name, script_exists, entry_missing,
                    old_version, draft_url, args.main_branch, draft_text)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / SUMMARY_FILE).write_text(text)
     (output_dir / "conversion_check.json").write_text(json.dumps({
         "old_version": old_version, "new_version": new_version, "script": script_name,
         "script_exists": script_exists, "package_entry_missing": entry_missing,
-        "changes": [{"class": c.class_name, "kind": c.kind, "detail": c.detail, "covered": c not in uncovered}
+        "changes": [{"class": c.class_name, "kind": c.kind, "detail": c.detail, "status": status[id(c)]}
                     for c in changes]}, indent=2))
-    logger.info("%s changes of the public interface, %s not in the conversion script %s",
+    logger.info("%s changes of the public interface, %s missing in the conversion script %s",
                 len(changes), len(uncovered), script_name)
     for change in uncovered:
         logger.warning("%s: %s %s", change.class_name, KIND_TEXT[change.kind], change.detail)
